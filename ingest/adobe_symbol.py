@@ -27,6 +27,7 @@ from __future__ import annotations
 # Word stores these offset into the F000 private-use block.
 ADOBE_SYMBOL = {
     0x2D: "−",   # minus
+    0x3E: ">",   # greater (Adobe Symbol "greater" = 0x3E) -- YIJC 2026 H2 P1 Q25
     0x31: "1",   # digit one (Adobe Symbol "one" = 0x31) -- JPJC 2026 H2 P2 Q2(a)(iii) "min-1"
     0x44: "\u2206",   # capital Delta -- JPJC 2026 H2 P2 answers
     0x2C: ",",   # comma -- JPJC 2026 H2 P2 Q4(d)(i)

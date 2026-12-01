@@ -275,6 +275,9 @@
      correctly; this was purely the CSS disagreeing with the code that
      writes it. */
   .stem .el, .ws .el{font-family:"Times New Roman",Georgia,serif;font-style:normal}
+  /* Inside an italic marker note the upright serif l looked like an un-italicised letter next to the italic C:
+     let it follow the note (italic, same font). */
+  .ws p.mark-note .el{font-family:inherit;font-style:italic}
   /* A run the source document explicitly sets in Times New Roman -- in
      practice the Roman numeral of an oxidation state, lead(II)/copper(II).
      Upright, unlike .el: an oxidation state is not a quantity symbol. The

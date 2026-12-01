@@ -924,6 +924,7 @@
     // The role lookup and the question list don't depend on each other; the heavy
     // per-question fetch (hydrate) waits on ME_READY before it needs ME.isAdmin.
     ME_READY = loadMe(session).catch(e=>console.warn('role lookup failed', e));
+    CACHE_UID = session.user.id || null;          // the local list cache is per user
     await Promise.all([ME_READY, loadQuestions()]);
   }
   $('#signin').addEventListener('click', signIn);
@@ -936,7 +937,7 @@
     // on success the browser redirects to Google; we only reach here on error
     if(error){ msg.textContent = "Couldn't start Google sign-in — please try again."; msg.className='msg error'; }
   }
-  $('#signout').addEventListener('click', async ()=>{ await sb.auth.signOut(); ALL=[]; SEARCH_CACHE.clear(); BT_READY=false; showGate(); });
+  $('#signout').addEventListener('click', async ()=>{ await sb.auth.signOut(); await cacheClear(); CACHE_UID=null; ALL=[]; SEARCH_CACHE.clear(); BT_READY=false; showGate(); });
 
   // ---------------- data ----------------
   // Run a query builder page by page (1000 rows at a time) until a short page comes back.
@@ -949,40 +950,99 @@
       if(!data || data.length < SIZE) return { data:all, error:null };
     }
   }
-  async function loadQuestions(){
-    const results = $('#results');
-    results.innerHTML = '<div class="loading">Loading questions…</div>';
-    // LIGHT list: only what filtering and the card header need. The heavy fields
-    // (question HTML, worked solution, options, images) are fetched per page by
-    // hydrate() when cards are about to be drawn.
-    // The API returns at most 1000 rows per request (Supabase "Max rows"), so page through with
-    // .range(). The order must be total (question_number alone has ties across papers), else rows
-    // can be skipped or repeated at a page boundary: tie-break on id.
-    const { data, error } = await fetchAllPages(() => sb
-      .from('questions')
-      .select(`id, type, section_label, question_number, status,
-               papers ( school, year, level, paper_number, paper_name, assessment_type, source_path ),
-               question_topics ( topics ( id, code, name, ordinal, syllabus ) ),
-               question_los ( part_label, learning_objectives ( id, section_code, text, syllabus, topic_id ) ),
-               question_question_types ( part_label, question_types ( id, code, name, area ) )`)
-      .eq('status','approved')
-      .order('question_number')
-      .order('id'));
-    if(error){
-      results.innerHTML = '<div class="empty"><b>Couldn\'t load questions.</b><br>'+
-        'Check your connection and that you\'re signed in, then reload.</div>';
-      console.error(error); return;
+  // Same idea as fetchAllPages, but asks for several 1000-row pages at once instead of
+  // waiting for each in turn (the bank is just over 1000 questions, so the second page used
+  // to cost a whole extra round trip). Pages are read in order and the first short page
+  // ends the list; any later (empty) pages in the batch are ignored.
+  async function fetchAllPagesParallel(build, batch = 3){
+    const SIZE = 1000; let all = [];
+    for(let b = 0; ; b += batch){
+      const res = await Promise.all(Array.from({ length:batch }, (_, i) => {
+        const from = (b + i) * SIZE;
+        return build().range(from, from + SIZE - 1);
+      }));
+      for(const r of res){
+        if(r.error) return { data:null, error:r.error };
+        all = all.concat(r.data || []);
+        if(!r.data || r.data.length < SIZE) return { data:all, error:null };
+      }
     }
-    ALL = (data||[]).map(q => ({
-      ...q,
-      paper: q.papers || null,
-      assets: [],
-      topics: (q.question_topics||[]).map(x=>x.topics).filter(Boolean),
-      los: (q.question_los||[]).map(x=>x.learning_objectives).filter(Boolean),
-      los_raw: (q.question_los||[]),
-      qtypes: (q.question_question_types||[]),
-      _full: false
-    }));
+  }
+
+  // ---- local cache of the light question list (IndexedDB) ----
+  // Stale-while-revalidate: draw from the last copy at once, fetch the fresh list in the
+  // background, and only redraw if something changed. Keyed per user and cleared at sign-out.
+  // Bump CACHE_VER whenever the shape of the cached rows changes.
+  const CACHE_VER = 'v1';
+  let CACHE_UID = null;
+  const idbOpen = () => new Promise((res, rej) => {
+    const r = indexedDB.open('qb-cache', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  async function cacheGet(k){
+    try{
+      const db = await idbOpen();
+      return await new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    }catch(e){ return undefined; }
+  }
+  async function cacheSet(k, v){
+    try{
+      const db = await idbOpen();
+      await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); });
+    }catch(e){ console.warn('cache write failed', e); }
+  }
+  async function cacheClear(){
+    try{
+      const db = await idbOpen();
+      await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').clear(); t.oncomplete = res; t.onerror = () => rej(t.error); });
+    }catch(e){}
+  }
+
+  // Small reference tables, fetched once and joined in JS. This keeps the big questions query
+  // free of nested joins (papers, topics, LO text and question types used to be embedded in
+  // every row, which made the database do the work and repeated each LO's text per tag).
+  // Any failure throws, so a half-empty lookup can never be drawn or cached.
+  async function fetchLookups(){
+    const [p, t, l, y] = await Promise.all([
+      sb.from('papers').select('id, school, year, level, paper_number, paper_name, assessment_type, source_path'),
+      sb.from('topics').select('id, code, name, ordinal, syllabus'),
+      sb.from('learning_objectives').select('id, section_code, text, topic_id, syllabus').order('section_code'),
+      sb.from('question_types').select('id, code, name, area').order('ordinal')
+    ]);
+    for(const r of [p, t, l, y]) if(r.error) throw r.error;
+    return { papers:p.data||[], topics:t.data||[],
+             los:(l.data||[]).slice().sort(byCode), types:y.data||[] };
+  }
+  const QCOLS = `id, paper_id, type, section_label, question_number, status,
+               question_topics ( topic_id ),
+               question_los ( part_label, lo_id ),
+               question_question_types ( part_label, type_id )`;
+
+  // Rebuild the shape the rest of the app reads (q.paper, q.topics, q.los, q.los_raw, q.qtypes)
+  // from the id-only rows plus the lookups.
+  function assemble(rows, lk){
+    const P = new Map(lk.papers.map(x => [x.id, x])), T = new Map(lk.topics.map(x => [x.id, x])),
+          L = new Map(lk.los.map(x => [x.id, x])),    Y = new Map(lk.types.map(x => [x.id, x]));
+    return rows.map(r => {
+      const los_raw = (r.question_los||[]).map(x => ({ part_label:x.part_label, learning_objectives:L.get(x.lo_id) || null }));
+      return {
+        id:r.id, paper_id:r.paper_id, type:r.type, section_label:r.section_label,
+        question_number:r.question_number, status:r.status,
+        paper: P.get(r.paper_id) || null,
+        assets: [],
+        topics: (r.question_topics||[]).map(x => T.get(x.topic_id)).filter(Boolean),
+        los: los_raw.map(x => x.learning_objectives).filter(Boolean),
+        los_raw,
+        qtypes: (r.question_question_types||[]).map(x => ({ part_label:x.part_label, question_types:Y.get(x.type_id) || null })),
+        _full: false
+      };
+    });
+  }
+
+  function applyQuestions(rows, lk){
+    LO_CATALOGUE = lk.los; QT_CATALOGUE = lk.types;     // so loadCatalogue()/loadTypes() need no fetch
+    ALL = assemble(rows, lk);
     BYID = new Map(ALL.map(q => [q.id, q]));
     wsSync();
     BT_READY = false;
@@ -991,6 +1051,47 @@
     buildLoFilter().catch(e => console.warn('LO filter failed', e)).then(render);
     // Browse by type may already be open (opened while the list was still loading): rebuild it from the real data.
     if(!$('#bt').classList.contains('hidden')) btOpen().catch(e => console.warn('browse refresh failed', e));
+  }
+
+  async function loadQuestions(){
+    const results = $('#results');
+    const t0 = performance.now(), ms = () => Math.round(performance.now() - t0) + 'ms';
+    // LIGHT list: only what filtering and the card header need. The heavy fields
+    // (question HTML, worked solution, options, images) are fetched per page by
+    // hydrate() when cards are about to be drawn.
+    const key = 'light:' + CACHE_VER + ':' + (CACHE_UID || '');
+    const cached = CACHE_UID ? await cacheGet(key) : undefined;
+    let painted = false;
+    if(cached && cached.rows && cached.lk){
+      try{ applyQuestions(cached.rows, cached.lk); painted = true; console.info('[load] drawn from cache in ' + ms()); }
+      catch(e){ console.warn('cached list unusable, refetching', e); }
+    }
+    if(!painted) results.innerHTML = '<div class="loading">Loading questions…</div>';
+
+    // The API returns at most 1000 rows per request (Supabase "Max rows"), so page with
+    // .range(). The order must be total (question_number alone has ties across papers), else rows
+    // can be skipped or repeated at a page boundary: tie-break on id.
+    let rows, lk;
+    try{
+      const [lkRes, qRes] = await Promise.all([
+        fetchLookups(),
+        fetchAllPagesParallel(() => sb.from('questions').select(QCOLS)
+          .eq('status','approved').order('question_number').order('id'))
+      ]);
+      if(qRes.error) throw qRes.error;
+      rows = qRes.data || []; lk = lkRes;
+    }catch(error){
+      console.error(error);
+      if(painted) return;                       // keep showing the cached copy
+      results.innerHTML = '<div class="empty"><b>Couldn\'t load questions.</b><br>'+
+        'Check your connection and that you\'re signed in, then reload.</div>';
+      return;
+    }
+    console.info('[load] fresh list (' + rows.length + ' questions) in ' + ms());
+    const sig = JSON.stringify([rows, lk]);
+    if(painted && cached.sig === sig) return;   // nothing changed since the cached copy
+    applyQuestions(rows, lk);
+    if(CACHE_UID) cacheSet(key, { rows, lk, sig, at:Date.now() });
   }
 
   // ---------------- per-page heavy fetch ----------------

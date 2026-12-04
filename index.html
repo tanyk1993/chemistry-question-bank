@@ -128,6 +128,8 @@
     color:var(--muted);margin:-.1rem 0 .25rem;line-height:1.35}
   .source>div{font-weight:600;color:var(--ink)}
   .source .source-sub{font-weight:400;color:var(--muted)}
+  .sources{display:flex;flex-wrap:wrap;gap:.25rem 1.6rem;margin:-.1rem 0 .25rem}
+  .sources .source{margin:0}
   .source>a{font-weight:600;color:var(--teal);text-decoration:none;cursor:pointer;
     border-bottom:1px dotted var(--teal)}
   .source>a:hover{border-bottom-style:solid}
@@ -1007,15 +1009,21 @@
   // every row, which made the database do the work and repeated each LO's text per tag).
   // Any failure throws, so a half-empty lookup can never be drawn or cached.
   async function fetchLookups(){
-    const [p, t, l, y] = await Promise.all([
+    const [p, t, l, y, s] = await Promise.all([
       sb.from('papers').select('id, school, year, level, paper_number, paper_name, assessment_type, source_path'),
       sb.from('topics').select('id, code, name, ordinal, syllabus'),
       sb.from('learning_objectives').select('id, section_code, text, topic_id, syllabus').order('section_code'),
-      sb.from('question_types').select('id, code, name, area').order('ordinal')
+      sb.from('question_types').select('id, code, name, area').order('ordinal'),
+      // Extra appearances of a repeated question in other papers (a handful of rows).
+      sb.from('question_sources').select('question_id, paper_id, question_number, section_label')
     ]);
     for(const r of [p, t, l, y]) if(r.error) throw r.error;
+    // The extra stamps are optional: if the table is missing or unreadable the cards
+    // simply show their own source, as before. Never let it break the question list.
+    if(s.error) console.warn('question_sources unavailable:', s.error.message);
     return { papers:p.data||[], topics:t.data||[],
-             los:(l.data||[]).slice().sort(byCode), types:y.data||[] };
+             los:(l.data||[]).slice().sort(byCode), types:y.data||[],
+             sources: s.error ? [] : (s.data||[]) };
   }
   const QCOLS = `id, paper_id, type, section_label, question_number, status,
                question_topics ( topic_id ),
@@ -1027,12 +1035,23 @@
   function assemble(rows, lk){
     const P = new Map(lk.papers.map(x => [x.id, x])), T = new Map(lk.topics.map(x => [x.id, x])),
           L = new Map(lk.los.map(x => [x.id, x])),    Y = new Map(lk.types.map(x => [x.id, x]));
+    // question id -> the other papers it also appeared in, oldest first (lk.sources is
+    // absent in a list cached before this table existed)
+    const S = new Map();
+    (lk.sources || []).forEach(x => {
+      const paper = P.get(x.paper_id); if(!paper) return;
+      if(!S.has(x.question_id)) S.set(x.question_id, []);
+      S.get(x.question_id).push({ paper, question_number:x.question_number, section_label:x.section_label });
+    });
+    S.forEach(a => a.sort((m, n) => (m.paper.year||0) - (n.paper.year||0) ||
+                                     String(m.paper.school||'').localeCompare(String(n.paper.school||''))));
     return rows.map(r => {
       const los_raw = (r.question_los||[]).map(x => ({ part_label:x.part_label, learning_objectives:L.get(x.lo_id) || null }));
       return {
         id:r.id, paper_id:r.paper_id, type:r.type, section_label:r.section_label,
         question_number:r.question_number, status:r.status,
         paper: P.get(r.paper_id) || null,
+        sources: S.get(r.id) || [],
         assets: [],
         topics: (r.question_topics||[]).map(x => T.get(x.topic_id)).filter(Boolean),
         los: los_raw.map(x => x.learning_objectives).filter(Boolean),
@@ -2301,8 +2320,9 @@
     if(isDbq(q)) el.appendChild(dbqBanner());
     el.appendChild(head);
 
-    if(q.paper){
-      const p=q.paper;
+    // One source stamp for a paper this question appeared in. A repeated question has its
+    // own paper (the first it was ingested from) plus any in q.sources.
+    const sourceStamp = (p, secLabel, qNum) => {
       const l1=[p.school, p.year].filter(Boolean).join(' ');
       // paper_name is free text set by an admin ("WA2"); only fall back to
       // P{n} for genuinely numbered papers, so a WA isn't labelled "P2".
@@ -2311,9 +2331,9 @@
       // question type has to appear or "WA2 Q1" is ambiguous.
       // section_label is free text an admin sets ('MCQ', 'SQ', ...). Fall back to
       // the question type only when it hasn't been filled in.
-      const sect = q.section_label || (q.type==='mcq' ? 'MCQ' : null);
-      const qlabel = q.question_number
-        ? [sect, (sect ? '' : 'Q') + q.question_number].filter(Boolean).join(' ')
+      const sect = secLabel || (q.type==='mcq' ? 'MCQ' : null);
+      const qlabel = qNum
+        ? [sect, (sect ? '' : 'Q') + qNum].filter(Boolean).join(' ')
         : null;
       const l2=[p.level, pname, qlabel].filter(Boolean).join(' ');
       if(l1||l2){
@@ -2338,7 +2358,19 @@
           src.appendChild(a);
         }
         if(l2){ const b=document.createElement('div'); b.className='source-sub'; b.textContent=l2; src.appendChild(b); }
-        el.appendChild(src);
+        return src;
+      }
+      return null;
+    };
+    if(q.paper){
+      const stamps = [sourceStamp(q.paper, q.section_label, q.question_number)];
+      (q.sources||[]).forEach(x => stamps.push(sourceStamp(x.paper, x.section_label, x.question_number)));
+      const shownStamps = stamps.filter(Boolean);
+      if(shownStamps.length === 1) el.appendChild(shownStamps[0]);       // unchanged layout
+      else if(shownStamps.length){
+        const wrap=document.createElement('div'); wrap.className='sources';
+        shownStamps.forEach(x => wrap.appendChild(x));
+        el.appendChild(wrap);
       }
     }
 

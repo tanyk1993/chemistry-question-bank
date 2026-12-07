@@ -281,7 +281,12 @@ def sym_to_text(font: str, char: str) -> str:
               # H2 P3 (Table 4.1 "\u0394Hf\u29b5", Q4(c)(ii) "\u0394H\u29b5 = x", Q5(d)(i) "E\u29b5"). The
               # school's Word PDF substitutes SymbolMT and prints a bare comma-like
               # dot there, so the identity comes from the chemistry (flagged).
-              "chemical": {"F03D": "\u21cc", "F02C": "\u29b5"}}.get((font or "").strip().lower())
+              # 0x23 is the single-bond dash in "C-H" / "C1-C2" (first seen RVHS
+              # 2024 H2 P1 Q20, Q22 (x2)). The font is not embedded in the school's
+              # Word PDF, so a fallback glyph prints there; the context (a bond
+              # between two named atoms) fixes the identity: en dash (flagged).
+              "chemical": {"F03D": "\u21cc", "F02C": "\u29b5",
+                           "F023": "\u2013"}}.get((font or "").strip().lower())
     if table is None:
         raise UnknownSymbol(f"unmapped w:sym font {font!r} (char {char!r})")
     key = (char or "").strip().upper()

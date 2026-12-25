@@ -1825,3 +1825,18 @@ MCQ_FIXUPS.extend([
      '</span></td><td>Last to precipitate</td>', 1,
      "drawn arrow in the middle header cell of the options table, rebuilt as a CSS arrow."),
 ])
+
+
+# SAJC 2024 H2 P1 (2026-12-25) ------------------------------------------------
+_SA24 = ("SAJC", "H2", "P1", 2024)
+MCQ_FIXUPS.extend([
+    # Q23: "Highest pH ------> Lowest pH" has a drawn arrow in the middle header
+    # cell; rebuilt as a CSS arrow (same device as RVHS 2026 Q16).
+    (_SA24 + (23,), "html",
+     r'<td>\x00FIG\x00</td><td>Lowest pH</td>',
+     '<td><span style="display:flex;align-items:center">'
+     '<span style="flex:1;border-top:1.3px solid currentColor"></span>'
+     '<span style="font-size:.55em;margin:0 0 0 -.3em;line-height:1">►</span>'
+     '</span></td><td>Lowest pH</td>', 1,
+     "drawn arrow in the middle header cell of the options table, rebuilt as a CSS arrow."),
+])

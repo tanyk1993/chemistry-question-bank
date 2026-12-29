@@ -148,6 +148,8 @@ SYMBOL = {
 
 # Wingdings 2 (a different font from Wingdings: own table).
 WINGDINGS_2 = {
+    # TJC 2024 H2 P1 Q1: the radical dot in "35Cl[F096]" (Word PDF page 2).
+    "F096": "\u2022",
     # DHS 2024 H2 P1 answers (2026-10-10): the tick / cross in the per-option
     # marks column of every question table. Evidence = the Word PDF page images
     # (a tick and a small cross) AND the counts: 21 F050 vs 20 F04F match the 21
